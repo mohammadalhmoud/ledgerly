@@ -16,11 +16,15 @@ import { BillsModule } from './bills/bills.module';
 import { PaymentsModule } from './payments/payments.module';
 import { ReportsModule } from './reports/reports.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { AuditModule } from './audit/audit.module';
+import { LedgerModule } from './ledger/ledger.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     PrismaModule,
+    LedgerModule,
+    AuditModule,
     AuthModule,
     OrganizationsModule,
     AccountsModule,

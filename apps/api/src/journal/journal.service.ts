@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { EntryStatus, JournalSource, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { nextNumber, toDateOnly } from '../common/utils';
 import { CreateJournalEntryDto, JournalLineDto } from './dto/journal.dto';
 import { ListJournalQuery } from './dto/list-journal.query';
@@ -14,11 +16,17 @@ const ENTRY_INCLUDE = {
   invoice: { select: { id: true, number: true } },
   bill: { select: { id: true, number: true } },
   payment: { select: { id: true, number: true } },
+  reversalOf: { select: { id: true, number: true } },
+  reversedBy: { select: { id: true, number: true } },
 };
 
 @Injectable()
 export class JournalService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly ledger: LedgerService,
+  ) {}
 
   async list(organizationId: string, query: ListJournalQuery) {
     const page = query.page ?? 1;
@@ -89,11 +97,34 @@ export class JournalService {
         },
         include: ENTRY_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId: userId,
+          action: 'journal.created',
+          entityType: 'JOURNAL_ENTRY',
+          entityId: entry.id,
+          summary: `Created draft journal entry JE-${String(entry.number).padStart(4, '0')}`,
+          metadata: {
+            number: entry.number,
+            date: entry.date.toISOString().slice(0, 10),
+            totalDebit: entry.lines
+              .reduce((sum, line) => sum.plus(line.debit), new Prisma.Decimal(0))
+              .toFixed(2),
+          },
+        },
+        tx,
+      );
       return this.withTotal(entry);
     });
   }
 
-  async update(organizationId: string, entryId: string, dto: CreateJournalEntryDto) {
+  async update(
+    organizationId: string,
+    entryId: string,
+    dto: CreateJournalEntryDto,
+    actorId?: string,
+  ) {
     const entry = await this.get(organizationId, entryId);
     if (entry.status !== EntryStatus.DRAFT) {
       throw new BadRequestException('Only draft entries can be edited');
@@ -113,11 +144,23 @@ export class JournalService {
         },
         include: ENTRY_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'journal.updated',
+          entityType: 'JOURNAL_ENTRY',
+          entityId: entryId,
+          summary: `Updated draft journal entry JE-${String(updated.number).padStart(4, '0')}`,
+          metadata: { number: updated.number, date: updated.date.toISOString().slice(0, 10) },
+        },
+        tx,
+      );
       return this.withTotal(updated);
     });
   }
 
-  async post(organizationId: string, entryId: string) {
+  async post(organizationId: string, entryId: string, actorId?: string) {
     const entry = await this.get(organizationId, entryId);
     if (entry.status === EntryStatus.POSTED) {
       throw new BadRequestException('This entry is already posted');
@@ -128,15 +171,34 @@ export class JournalService {
 
     this.assertBalanced(entry.lines);
 
-    const updated = await this.prisma.journalEntry.update({
-      where: { id: entryId },
-      data: { status: EntryStatus.POSTED, postedAt: new Date() },
-      include: ENTRY_INCLUDE,
+    return this.prisma.$transaction(async (tx) => {
+      await this.ledger.assertPeriodOpen(organizationId, entry.date, tx);
+      const updated = await tx.journalEntry.update({
+        where: { id: entryId },
+        data: { status: EntryStatus.POSTED, postedAt: new Date() },
+        include: ENTRY_INCLUDE,
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'journal.posted',
+          entityType: 'JOURNAL_ENTRY',
+          entityId: entryId,
+          summary: `Posted journal entry JE-${String(updated.number).padStart(4, '0')}`,
+          metadata: {
+            number: updated.number,
+            date: updated.date.toISOString().slice(0, 10),
+            totalDebit: entry.totalDebit,
+          },
+        },
+        tx,
+      );
+      return this.withTotal(updated);
     });
-    return this.withTotal(updated);
   }
 
-  async void(organizationId: string, entryId: string) {
+  async void(organizationId: string, entryId: string, actorId?: string) {
     const entry = await this.get(organizationId, entryId);
     if (entry.source !== JournalSource.MANUAL) {
       throw new BadRequestException(
@@ -149,16 +211,42 @@ export class JournalService {
     if (entry.status === EntryStatus.DRAFT) {
       throw new BadRequestException('Draft entries can be deleted, not voided');
     }
+    if (entry.voidedAt || entry.reversedBy) {
+      throw new BadRequestException('This entry has already been reversed');
+    }
 
-    const updated = await this.prisma.journalEntry.update({
-      where: { id: entryId },
-      data: { status: EntryStatus.VOID, voidedAt: new Date() },
-      include: ENTRY_INCLUDE,
+    return this.prisma.$transaction(async (tx) => {
+      const reversal = await this.ledger.createReversal(tx, {
+        organizationId,
+        entryId,
+        actorId,
+        memo: `Reversal of JE-${String(entry.number).padStart(4, '0')}${entry.memo ? ` · ${entry.memo}` : ''}`,
+      });
+      const updated = await tx.journalEntry.findUniqueOrThrow({
+        where: { id: entryId },
+        include: ENTRY_INCLUDE,
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'journal.voided',
+          entityType: 'JOURNAL_ENTRY',
+          entityId: entryId,
+          summary: `Voided journal entry JE-${String(entry.number).padStart(4, '0')} with reversal JE-${String(reversal.number).padStart(4, '0')}`,
+          metadata: {
+            number: entry.number,
+            reversalNumber: reversal.number,
+            totalDebit: entry.totalDebit,
+          },
+        },
+        tx,
+      );
+      return this.withTotal(updated);
     });
-    return this.withTotal(updated);
   }
 
-  async remove(organizationId: string, entryId: string) {
+  async remove(organizationId: string, entryId: string, actorId?: string) {
     const entry = await this.get(organizationId, entryId);
     if (entry.status !== EntryStatus.DRAFT) {
       throw new BadRequestException('Only draft entries can be deleted');
@@ -166,8 +254,22 @@ export class JournalService {
     if (entry.source !== JournalSource.MANUAL) {
       throw new BadRequestException('This entry belongs to a document and cannot be deleted');
     }
-    await this.prisma.journalEntry.delete({ where: { id: entryId } });
-    return { removed: true };
+    return this.prisma.$transaction(async (tx) => {
+      await tx.journalEntry.delete({ where: { id: entryId } });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'journal.deleted',
+          entityType: 'JOURNAL_ENTRY',
+          entityId: entryId,
+          summary: `Deleted draft journal entry JE-${String(entry.number).padStart(4, '0')}`,
+          metadata: { number: entry.number, totalDebit: entry.totalDebit },
+        },
+        tx,
+      );
+      return { removed: true };
+    });
   }
 
   /**

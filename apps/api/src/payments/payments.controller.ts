@@ -1,6 +1,8 @@
 import { Controller, Delete, Get, Param } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles, WRITE_ROLES } from '../common/decorators/metadata.decorators';
+import { AuthUser } from '../common/types';
 import { PaymentsService } from './payments.service';
 
 @ApiTags('Payments')
@@ -16,7 +18,11 @@ export class PaymentsController {
 
   @Roles(...WRITE_ROLES)
   @Delete(':paymentId')
-  void(@Param('orgId') orgId: string, @Param('paymentId') paymentId: string) {
-    return this.paymentsService.void(orgId, paymentId);
+  void(
+    @Param('orgId') orgId: string,
+    @Param('paymentId') paymentId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.paymentsService.void(orgId, paymentId, user.userId);
   }
 }

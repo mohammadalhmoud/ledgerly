@@ -7,6 +7,8 @@ import {
 } from '@nestjs/common';
 import { AccountType, Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { toDateOnly } from '../common/utils';
 import { createOrganizationWithDefaults } from './organization-setup';
 import { AddMemberDto, CreateOrganizationDto, UpdateMemberDto } from './dto/members.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
@@ -14,7 +16,10 @@ import { UpdateSettingsDto } from './dto/update-settings.dto';
 
 @Injectable()
 export class OrganizationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
 
   async listForUser(userId: string) {
     const memberships = await this.prisma.membership.findMany({
@@ -66,15 +71,41 @@ export class OrganizationsService {
     return organization;
   }
 
-  async update(organizationId: string, dto: UpdateOrganizationDto) {
-    await this.get(organizationId);
-    return this.prisma.organization.update({
-      where: { id: organizationId },
-      data: {
-        name: dto.name?.trim(),
-        currency: dto.currency?.toUpperCase(),
-        fiscalYearStartMonth: dto.fiscalYearStartMonth,
-      },
+  async update(organizationId: string, dto: UpdateOrganizationDto, actorId?: string) {
+    const organization = await this.get(organizationId);
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.organization.update({
+        where: { id: organizationId },
+        data: {
+          name: dto.name?.trim(),
+          currency: dto.currency?.toUpperCase(),
+          fiscalYearStartMonth: dto.fiscalYearStartMonth,
+        },
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'organization.updated',
+          entityType: 'ORGANIZATION',
+          entityId: organizationId,
+          summary: `Updated organization settings for ${updated.name}`,
+          metadata: {
+            before: {
+              name: organization.name,
+              currency: organization.currency,
+              fiscalYearStartMonth: organization.fiscalYearStartMonth,
+            },
+            after: {
+              name: updated.name,
+              currency: updated.currency,
+              fiscalYearStartMonth: updated.fiscalYearStartMonth,
+            },
+          },
+        },
+        tx,
+      );
+      return updated;
     });
   }
 
@@ -90,7 +121,7 @@ export class OrganizationsService {
     return settings;
   }
 
-  async updateSettings(organizationId: string, dto: UpdateSettingsDto) {
+  async updateSettings(organizationId: string, dto: UpdateSettingsDto, actorId?: string) {
     await this.getSettings(organizationId);
 
     if (dto.defaultArAccountId) {
@@ -100,20 +131,49 @@ export class OrganizationsService {
       await this.assertAccountType(organizationId, dto.defaultApAccountId, AccountType.LIABILITY);
     }
 
-    return this.prisma.organizationSettings.update({
-      where: { organizationId },
-      data: {
-        ...(dto.defaultArAccountId !== undefined && {
-          defaultArAccountId: dto.defaultArAccountId,
-        }),
-        ...(dto.defaultApAccountId !== undefined && {
-          defaultApAccountId: dto.defaultApAccountId,
-        }),
-      },
-      include: {
-        defaultArAccount: { select: { id: true, code: true, name: true, type: true } },
-        defaultApAccount: { select: { id: true, code: true, name: true, type: true } },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const settings = await tx.organizationSettings.update({
+        where: { organizationId },
+        data: {
+          ...(dto.defaultArAccountId !== undefined && {
+            defaultArAccountId: dto.defaultArAccountId,
+          }),
+          ...(dto.defaultApAccountId !== undefined && {
+            defaultApAccountId: dto.defaultApAccountId,
+          }),
+          ...(dto.booksLockedThrough !== undefined && {
+            booksLockedThrough: dto.booksLockedThrough ? toDateOnly(dto.booksLockedThrough) : null,
+          }),
+        },
+        include: {
+          defaultArAccount: { select: { id: true, code: true, name: true, type: true } },
+          defaultApAccount: { select: { id: true, code: true, name: true, type: true } },
+        },
+      });
+
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'settings.updated',
+          entityType: 'SETTINGS',
+          entityId: settings.id,
+          summary:
+            dto.booksLockedThrough !== undefined
+              ? settings.booksLockedThrough
+                ? `Locked the books through ${settings.booksLockedThrough.toISOString().slice(0, 10)}`
+                : 'Unlocked the books'
+              : 'Updated default accounting accounts',
+          metadata: {
+            defaultArAccountId: settings.defaultArAccountId,
+            defaultApAccountId: settings.defaultApAccountId,
+            booksLockedThrough: settings.booksLockedThrough?.toISOString().slice(0, 10) ?? null,
+          },
+        },
+        tx,
+      );
+
+      return settings;
     });
   }
 
@@ -125,7 +185,12 @@ export class OrganizationsService {
     });
   }
 
-  async addMember(organizationId: string, requesterRole: Role, dto: AddMemberDto) {
+  async addMember(
+    organizationId: string,
+    requesterRole: Role,
+    dto: AddMemberDto,
+    actorId?: string,
+  ) {
     if (dto.role === Role.OWNER && requesterRole !== Role.OWNER) {
       throw new ForbiddenException('Only an owner can add another owner');
     }
@@ -145,9 +210,24 @@ export class OrganizationsService {
     });
     if (existing) throw new ConflictException('This person is already a member');
 
-    return this.prisma.membership.create({
-      data: { organizationId, userId: user.id, role: dto.role },
-      include: { user: { select: { id: true, name: true, email: true } } },
+    return this.prisma.$transaction(async (tx) => {
+      const member = await tx.membership.create({
+        data: { organizationId, userId: user.id, role: dto.role },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'member.added',
+          entityType: 'MEMBERSHIP',
+          entityId: member.id,
+          summary: `Added ${member.user.name} as ${member.role.toLowerCase()}`,
+          metadata: { email: member.user.email, role: member.role },
+        },
+        tx,
+      );
+      return member;
     });
   }
 
@@ -156,6 +236,7 @@ export class OrganizationsService {
     requesterRole: Role,
     membershipId: string,
     dto: UpdateMemberDto,
+    actorId?: string,
   ) {
     const member = await this.getMember(organizationId, membershipId);
 
@@ -169,14 +250,34 @@ export class OrganizationsService {
       await this.assertNotLastOwner(organizationId);
     }
 
-    return this.prisma.membership.update({
-      where: { id: membershipId },
-      data: { role: dto.role },
-      include: { user: { select: { id: true, name: true, email: true } } },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.membership.update({
+        where: { id: membershipId },
+        data: { role: dto.role },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'member.role_changed',
+          entityType: 'MEMBERSHIP',
+          entityId: membershipId,
+          summary: `Changed ${updated.user.name}'s role from ${member.role.toLowerCase()} to ${updated.role.toLowerCase()}`,
+          metadata: { before: member.role, after: updated.role, userId: updated.user.id },
+        },
+        tx,
+      );
+      return updated;
     });
   }
 
-  async removeMember(organizationId: string, requesterRole: Role, membershipId: string) {
+  async removeMember(
+    organizationId: string,
+    requesterRole: Role,
+    membershipId: string,
+    actorId?: string,
+  ) {
     const member = await this.getMember(organizationId, membershipId);
 
     if (member.role === Role.OWNER) {
@@ -186,8 +287,22 @@ export class OrganizationsService {
       await this.assertNotLastOwner(organizationId);
     }
 
-    await this.prisma.membership.delete({ where: { id: membershipId } });
-    return { removed: true };
+    return this.prisma.$transaction(async (tx) => {
+      await tx.membership.delete({ where: { id: membershipId } });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'member.removed',
+          entityType: 'MEMBERSHIP',
+          entityId: membershipId,
+          summary: `Removed ${member.userId} from the organization`,
+          metadata: { userId: member.userId, role: member.role },
+        },
+        tx,
+      );
+      return { removed: true };
+    });
   }
 
   private async getMember(organizationId: string, membershipId: string) {

@@ -6,12 +6,16 @@ import {
 } from '@nestjs/common';
 import { AccountType, EntryStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { CreateAccountDto, UpdateAccountDto } from './dto/account.dto';
 import { ListAccountsQuery } from './dto/list-accounts.query';
 
 @Injectable()
 export class AccountsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
 
   async list(organizationId: string, query: ListAccountsQuery) {
     const accounts = await this.prisma.account.findMany({
@@ -58,7 +62,7 @@ export class AccountsService {
     return account;
   }
 
-  async create(organizationId: string, dto: CreateAccountDto) {
+  async create(organizationId: string, dto: CreateAccountDto, actorId?: string) {
     const code = dto.code.trim();
     await this.assertCodeAvailable(organizationId, code);
 
@@ -66,20 +70,35 @@ export class AccountsService {
       throw new BadRequestException('Only asset accounts can be marked as cash accounts');
     }
 
-    return this.prisma.account.create({
-      data: {
-        organizationId,
-        code,
-        name: dto.name.trim(),
-        type: dto.type,
-        description: dto.description?.trim(),
-        isCashAccount: dto.isCashAccount ?? false,
-        isActive: dto.isActive ?? true,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const account = await tx.account.create({
+        data: {
+          organizationId,
+          code,
+          name: dto.name.trim(),
+          type: dto.type,
+          description: dto.description?.trim(),
+          isCashAccount: dto.isCashAccount ?? false,
+          isActive: dto.isActive ?? true,
+        },
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'account.created',
+          entityType: 'ACCOUNT',
+          entityId: account.id,
+          summary: `Created account ${account.code} · ${account.name}`,
+          metadata: { code: account.code, name: account.name, type: account.type },
+        },
+        tx,
+      );
+      return account;
     });
   }
 
-  async update(organizationId: string, accountId: string, dto: UpdateAccountDto) {
+  async update(organizationId: string, accountId: string, dto: UpdateAccountDto, actorId?: string) {
     const account = await this.get(organizationId, accountId);
 
     if (dto.code && dto.code.trim() !== account.code) {
@@ -89,20 +108,38 @@ export class AccountsService {
       throw new BadRequestException('Only asset accounts can be marked as cash accounts');
     }
 
-    return this.prisma.account.update({
-      where: { id: accountId },
-      data: {
-        code: dto.code?.trim(),
-        name: dto.name?.trim(),
-        description: dto.description === undefined ? undefined : dto.description?.trim() || null,
-        isCashAccount: dto.isCashAccount,
-        isActive: dto.isActive,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.account.update({
+        where: { id: accountId },
+        data: {
+          code: dto.code?.trim(),
+          name: dto.name?.trim(),
+          description: dto.description === undefined ? undefined : dto.description?.trim() || null,
+          isCashAccount: dto.isCashAccount,
+          isActive: dto.isActive,
+        },
+      });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'account.updated',
+          entityType: 'ACCOUNT',
+          entityId: accountId,
+          summary: `Updated account ${updated.code} · ${updated.name}`,
+          metadata: {
+            before: { code: account.code, name: account.name },
+            after: { code: updated.code, name: updated.name },
+          },
+        },
+        tx,
+      );
+      return updated;
     });
   }
 
-  async remove(organizationId: string, accountId: string) {
-    await this.get(organizationId, accountId);
+  async remove(organizationId: string, accountId: string, actorId?: string) {
+    const account = await this.get(organizationId, accountId);
 
     const [lines, invoiceLines, billLines, payments, arSettings, apSettings] = await Promise.all([
       this.prisma.journalLine.count({ where: { accountId } }),
@@ -119,8 +156,22 @@ export class AccountsService {
       );
     }
 
-    await this.prisma.account.delete({ where: { id: accountId } });
-    return { removed: true };
+    return this.prisma.$transaction(async (tx) => {
+      await tx.account.delete({ where: { id: accountId } });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'account.deleted',
+          entityType: 'ACCOUNT',
+          entityId: accountId,
+          summary: `Deleted account ${account.code} · ${account.name}`,
+          metadata: { code: account.code, name: account.name, type: account.type },
+        },
+        tx,
+      );
+      return { removed: true };
+    });
   }
 
   private async assertCodeAvailable(organizationId: string, code: string) {

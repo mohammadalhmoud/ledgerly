@@ -9,14 +9,25 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { formatDocNumber, nextNumber, toDateOnly } from '../common/utils';
 import { RecordPaymentDto } from './dto/record-payment.dto';
 
 @Injectable()
 export class PaymentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly ledger: LedgerService,
+  ) {}
 
-  async recordForInvoice(organizationId: string, invoiceId: string, dto: RecordPaymentDto) {
+  async recordForInvoice(
+    organizationId: string,
+    invoiceId: string,
+    dto: RecordPaymentDto,
+    actorId?: string,
+  ) {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, organizationId },
       include: {
@@ -52,6 +63,7 @@ export class PaymentsService {
     const docNumber = formatDocNumber('INV', invoice.number);
 
     return this.prisma.$transaction(async (tx) => {
+      await this.ledger.assertPeriodOpen(organizationId, dto.date, tx);
       const paymentNumber = await nextNumber(tx, organizationId, 'payment');
       const paymentLabel = formatDocNumber('PMT', paymentNumber);
       const payment = await tx.payment.create({
@@ -109,6 +121,25 @@ export class PaymentsService {
         },
       });
 
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'payment.recorded',
+          entityType: 'PAYMENT',
+          entityId: payment.id,
+          summary: `Recorded receipt ${paymentLabel} for invoice ${docNumber}`,
+          metadata: {
+            amount: amount.toFixed(2),
+            direction: PaymentDirection.RECEIPT,
+            invoiceId,
+            invoiceNumber: invoice.number,
+            accountId: account.id,
+          },
+        },
+        tx,
+      );
+
       return tx.payment.findUnique({
         where: { id: payment.id },
         include: { journalEntry: { select: { id: true, number: true, status: true } } },
@@ -116,7 +147,12 @@ export class PaymentsService {
     });
   }
 
-  async recordForBill(organizationId: string, billId: string, dto: RecordPaymentDto) {
+  async recordForBill(
+    organizationId: string,
+    billId: string,
+    dto: RecordPaymentDto,
+    actorId?: string,
+  ) {
     const bill = await this.prisma.bill.findFirst({
       where: { id: billId, organizationId },
       include: {
@@ -152,6 +188,7 @@ export class PaymentsService {
     const docNumber = formatDocNumber('BILL', bill.number);
 
     return this.prisma.$transaction(async (tx) => {
+      await this.ledger.assertPeriodOpen(organizationId, dto.date, tx);
       const paymentNumber = await nextNumber(tx, organizationId, 'payment');
       const paymentLabel = formatDocNumber('PMT', paymentNumber);
       const payment = await tx.payment.create({
@@ -209,6 +246,25 @@ export class PaymentsService {
         },
       });
 
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'payment.recorded',
+          entityType: 'PAYMENT',
+          entityId: payment.id,
+          summary: `Recorded payment ${paymentLabel} for bill ${docNumber}`,
+          metadata: {
+            amount: amount.toFixed(2),
+            direction: PaymentDirection.DISBURSEMENT,
+            billId,
+            billNumber: bill.number,
+            accountId: account.id,
+          },
+        },
+        tx,
+      );
+
       return tx.payment.findUnique({
         where: { id: payment.id },
         include: { journalEntry: { select: { id: true, number: true, status: true } } },
@@ -229,7 +285,7 @@ export class PaymentsService {
     });
   }
 
-  async void(organizationId: string, paymentId: string) {
+  async void(organizationId: string, paymentId: string, actorId?: string) {
     const payment = await this.prisma.payment.findFirst({
       where: { id: paymentId, organizationId },
       include: { invoice: true, bill: true, journalEntry: true },
@@ -237,17 +293,24 @@ export class PaymentsService {
     if (!payment) throw new NotFoundException('Payment not found');
     if (payment.voidedAt) throw new BadRequestException('This payment is already void');
 
+    const paymentLabel = formatDocNumber('PMT', payment.number);
+
     return this.prisma.$transaction(async (tx) => {
+      let reversalNumber: number | null = null;
+      if (payment.journalEntry) {
+        const reversal = await this.ledger.createReversal(tx, {
+          organizationId,
+          entryId: payment.journalEntry.id,
+          actorId,
+          memo: `Reversal of payment ${paymentLabel}`,
+        });
+        reversalNumber = reversal.number;
+      }
+
       await tx.payment.update({
         where: { id: paymentId },
         data: { voidedAt: new Date() },
       });
-      if (payment.journalEntry) {
-        await tx.journalEntry.update({
-          where: { id: payment.journalEntry.id },
-          data: { status: EntryStatus.VOID, voidedAt: new Date() },
-        });
-      }
 
       if (payment.invoice && payment.invoice.status !== InvoiceStatus.VOID) {
         const remaining = await tx.payment.aggregate({
@@ -284,6 +347,25 @@ export class PaymentsService {
           },
         });
       }
+
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'payment.voided',
+          entityType: 'PAYMENT',
+          entityId: paymentId,
+          summary: `Voided payment ${paymentLabel}${reversalNumber ? ` with reversal JE-${String(reversalNumber).padStart(4, '0')}` : ''}`,
+          metadata: {
+            amount: payment.amount.toFixed(2),
+            direction: payment.direction,
+            invoiceId: payment.invoiceId,
+            billId: payment.billId,
+            reversalNumber,
+          },
+        },
+        tx,
+      );
 
       return { voided: true };
     });

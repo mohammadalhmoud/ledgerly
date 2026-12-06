@@ -8,6 +8,8 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { formatDocNumber, nextNumber, todayDateOnly, toDateOnly } from '../common/utils';
 import { BillLineDto, CreateBillDto } from './dto/bill.dto';
 import { ListBillsQuery } from './dto/list-bills.query';
@@ -33,7 +35,11 @@ const DETAIL_INCLUDE = {
 
 @Injectable()
 export class BillsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly ledger: LedgerService,
+  ) {}
 
   async list(organizationId: string, query: ListBillsQuery) {
     const page = query.page ?? 1;
@@ -84,7 +90,7 @@ export class BillsService {
     return this.decorate(bill);
   }
 
-  async create(organizationId: string, dto: CreateBillDto) {
+  async create(organizationId: string, dto: CreateBillDto, actorId?: string) {
     const { lines, subtotal } = await this.prepareLines(organizationId, dto.lines);
     await this.assertVendor(organizationId, dto.contactId);
     this.assertDates(dto.billDate, dto.dueDate);
@@ -105,11 +111,27 @@ export class BillsService {
         },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'bill.created',
+          entityType: 'BILL',
+          entityId: bill.id,
+          summary: `Created draft bill ${formatDocNumber('BILL', bill.number)} from ${bill.contact.name}`,
+          metadata: {
+            number: bill.number,
+            total: bill.total.toFixed(2),
+            contactId: bill.contactId,
+          },
+        },
+        tx,
+      );
       return this.decorate(bill);
     });
   }
 
-  async update(organizationId: string, billId: string, dto: CreateBillDto) {
+  async update(organizationId: string, billId: string, dto: CreateBillDto, actorId?: string) {
     const existing = await this.get(organizationId, billId);
     if (existing.status !== BillStatus.DRAFT) {
       throw new BadRequestException('Only draft bills can be edited');
@@ -134,11 +156,27 @@ export class BillsService {
         },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'bill.updated',
+          entityType: 'BILL',
+          entityId: billId,
+          summary: `Updated draft bill ${formatDocNumber('BILL', bill.number)}`,
+          metadata: {
+            number: bill.number,
+            total: bill.total.toFixed(2),
+            previousTotal: existing.total.toFixed(2),
+          },
+        },
+        tx,
+      );
       return this.decorate(bill);
     });
   }
 
-  async receive(organizationId: string, billId: string) {
+  async receive(organizationId: string, billId: string, actorId?: string) {
     const bill = await this.get(organizationId, billId);
     if (bill.status !== BillStatus.DRAFT) {
       throw new BadRequestException('Only draft bills can be received');
@@ -161,6 +199,7 @@ export class BillsService {
     const docNumber = formatDocNumber('BILL', bill.number);
 
     return this.prisma.$transaction(async (tx) => {
+      await this.ledger.assertPeriodOpen(organizationId, bill.billDate, tx);
       const journalNumber = await nextNumber(tx, organizationId, 'journal');
       await tx.journalEntry.create({
         data: {
@@ -172,6 +211,7 @@ export class BillsService {
           status: EntryStatus.POSTED,
           source: JournalSource.BILL,
           postedAt: new Date(),
+          createdById: actorId ?? null,
           billId,
           lines: {
             create: [
@@ -197,11 +237,28 @@ export class BillsService {
         data: { status: BillStatus.RECEIVED, postedAt: new Date() },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'bill.received',
+          entityType: 'BILL',
+          entityId: billId,
+          summary: `Received bill ${docNumber} from ${bill.contact.name}`,
+          metadata: {
+            number: bill.number,
+            total: bill.total.toFixed(2),
+            journalNumber,
+            billDate: bill.billDate.toISOString().slice(0, 10),
+          },
+        },
+        tx,
+      );
       return this.decorate(updated);
     });
   }
 
-  async void(organizationId: string, billId: string) {
+  async void(organizationId: string, billId: string, actorId?: string) {
     const bill = await this.get(organizationId, billId);
     if (bill.status === BillStatus.VOID) {
       throw new BadRequestException('This bill is already void');
@@ -211,29 +268,65 @@ export class BillsService {
       throw new BadRequestException('Void the bill payments before voiding the bill');
     }
 
+    const docNumber = formatDocNumber('BILL', bill.number);
+
     return this.prisma.$transaction(async (tx) => {
+      let reversalNumber: number | null = null;
       if (bill.journalEntry) {
-        await tx.journalEntry.update({
-          where: { id: bill.journalEntry.id },
-          data: { status: EntryStatus.VOID, voidedAt: new Date() },
+        const reversal = await this.ledger.createReversal(tx, {
+          organizationId,
+          entryId: bill.journalEntry.id,
+          actorId,
+          memo: `Reversal of bill ${docNumber} · ${bill.contact.name}`,
         });
+        reversalNumber = reversal.number;
       }
       const updated = await tx.bill.update({
         where: { id: billId },
         data: { status: BillStatus.VOID, voidedAt: new Date() },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'bill.voided',
+          entityType: 'BILL',
+          entityId: billId,
+          summary: `Voided bill ${docNumber}${reversalNumber ? ` with reversal JE-${String(reversalNumber).padStart(4, '0')}` : ''}`,
+          metadata: {
+            number: bill.number,
+            total: bill.total.toFixed(2),
+            reversalNumber,
+          },
+        },
+        tx,
+      );
       return this.decorate(updated);
     });
   }
 
-  async remove(organizationId: string, billId: string) {
+  async remove(organizationId: string, billId: string, actorId?: string) {
     const bill = await this.get(organizationId, billId);
     if (bill.status !== BillStatus.DRAFT) {
       throw new BadRequestException('Only draft bills can be deleted');
     }
-    await this.prisma.bill.delete({ where: { id: billId } });
-    return { removed: true };
+    return this.prisma.$transaction(async (tx) => {
+      await tx.bill.delete({ where: { id: billId } });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'bill.deleted',
+          entityType: 'BILL',
+          entityId: billId,
+          summary: `Deleted draft bill ${formatDocNumber('BILL', bill.number)}`,
+          metadata: { number: bill.number, total: bill.total.toFixed(2) },
+        },
+        tx,
+      );
+      return { removed: true };
+    });
   }
 
   private async prepareLines(organizationId: string, lines: BillLineDto[]) {

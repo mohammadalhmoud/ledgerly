@@ -8,6 +8,8 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { formatDocNumber, nextNumber, todayDateOnly, toDateOnly } from '../common/utils';
 import { CreateInvoiceDto, InvoiceLineDto } from './dto/invoice.dto';
 import { ListInvoicesQuery } from './dto/list-invoices.query';
@@ -33,7 +35,11 @@ const DETAIL_INCLUDE = {
 
 @Injectable()
 export class InvoicesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly ledger: LedgerService,
+  ) {}
 
   async list(organizationId: string, query: ListInvoicesQuery) {
     const page = query.page ?? 1;
@@ -84,7 +90,7 @@ export class InvoicesService {
     return this.decorate(invoice);
   }
 
-  async create(organizationId: string, dto: CreateInvoiceDto) {
+  async create(organizationId: string, dto: CreateInvoiceDto, actorId?: string) {
     const { lines, subtotal } = await this.prepareLines(organizationId, dto.lines);
     await this.assertCustomer(organizationId, dto.contactId);
     this.assertDates(dto.issueDate, dto.dueDate);
@@ -105,11 +111,27 @@ export class InvoicesService {
         },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'invoice.created',
+          entityType: 'INVOICE',
+          entityId: invoice.id,
+          summary: `Created draft invoice ${formatDocNumber('INV', invoice.number)} for ${invoice.contact.name}`,
+          metadata: {
+            number: invoice.number,
+            total: invoice.total.toFixed(2),
+            contactId: invoice.contactId,
+          },
+        },
+        tx,
+      );
       return this.decorate(invoice);
     });
   }
 
-  async update(organizationId: string, invoiceId: string, dto: CreateInvoiceDto) {
+  async update(organizationId: string, invoiceId: string, dto: CreateInvoiceDto, actorId?: string) {
     const existing = await this.get(organizationId, invoiceId);
     if (existing.status !== InvoiceStatus.DRAFT) {
       throw new BadRequestException('Only draft invoices can be edited');
@@ -134,11 +156,27 @@ export class InvoicesService {
         },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'invoice.updated',
+          entityType: 'INVOICE',
+          entityId: invoiceId,
+          summary: `Updated draft invoice ${formatDocNumber('INV', invoice.number)}`,
+          metadata: {
+            number: invoice.number,
+            total: invoice.total.toFixed(2),
+            previousTotal: existing.total.toFixed(2),
+          },
+        },
+        tx,
+      );
       return this.decorate(invoice);
     });
   }
 
-  async send(organizationId: string, invoiceId: string) {
+  async send(organizationId: string, invoiceId: string, actorId?: string) {
     const invoice = await this.get(organizationId, invoiceId);
     if (invoice.status !== InvoiceStatus.DRAFT) {
       throw new BadRequestException('Only draft invoices can be sent');
@@ -161,6 +199,7 @@ export class InvoicesService {
     const docNumber = formatDocNumber('INV', invoice.number);
 
     return this.prisma.$transaction(async (tx) => {
+      await this.ledger.assertPeriodOpen(organizationId, invoice.issueDate, tx);
       const journalNumber = await nextNumber(tx, organizationId, 'journal');
       await tx.journalEntry.create({
         data: {
@@ -172,6 +211,7 @@ export class InvoicesService {
           status: EntryStatus.POSTED,
           source: JournalSource.INVOICE,
           postedAt: new Date(),
+          createdById: actorId ?? null,
           invoiceId,
           lines: {
             create: [
@@ -197,11 +237,28 @@ export class InvoicesService {
         data: { status: InvoiceStatus.SENT, postedAt: new Date() },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'invoice.sent',
+          entityType: 'INVOICE',
+          entityId: invoiceId,
+          summary: `Sent invoice ${docNumber} to ${invoice.contact.name}`,
+          metadata: {
+            number: invoice.number,
+            total: invoice.total.toFixed(2),
+            journalNumber,
+            issueDate: invoice.issueDate.toISOString().slice(0, 10),
+          },
+        },
+        tx,
+      );
       return this.decorate(updated);
     });
   }
 
-  async void(organizationId: string, invoiceId: string) {
+  async void(organizationId: string, invoiceId: string, actorId?: string) {
     const invoice = await this.get(organizationId, invoiceId);
     if (invoice.status === InvoiceStatus.VOID) {
       throw new BadRequestException('This invoice is already void');
@@ -211,29 +268,65 @@ export class InvoicesService {
       throw new BadRequestException('Void the invoice payments before voiding the invoice');
     }
 
+    const docNumber = formatDocNumber('INV', invoice.number);
+
     return this.prisma.$transaction(async (tx) => {
+      let reversalNumber: number | null = null;
       if (invoice.journalEntry) {
-        await tx.journalEntry.update({
-          where: { id: invoice.journalEntry.id },
-          data: { status: EntryStatus.VOID, voidedAt: new Date() },
+        const reversal = await this.ledger.createReversal(tx, {
+          organizationId,
+          entryId: invoice.journalEntry.id,
+          actorId,
+          memo: `Reversal of invoice ${docNumber} · ${invoice.contact.name}`,
         });
+        reversalNumber = reversal.number;
       }
       const updated = await tx.invoice.update({
         where: { id: invoiceId },
         data: { status: InvoiceStatus.VOID, voidedAt: new Date() },
         include: DETAIL_INCLUDE,
       });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'invoice.voided',
+          entityType: 'INVOICE',
+          entityId: invoiceId,
+          summary: `Voided invoice ${docNumber}${reversalNumber ? ` with reversal JE-${String(reversalNumber).padStart(4, '0')}` : ''}`,
+          metadata: {
+            number: invoice.number,
+            total: invoice.total.toFixed(2),
+            reversalNumber,
+          },
+        },
+        tx,
+      );
       return this.decorate(updated);
     });
   }
 
-  async remove(organizationId: string, invoiceId: string) {
+  async remove(organizationId: string, invoiceId: string, actorId?: string) {
     const invoice = await this.get(organizationId, invoiceId);
     if (invoice.status !== InvoiceStatus.DRAFT) {
       throw new BadRequestException('Only draft invoices can be deleted');
     }
-    await this.prisma.invoice.delete({ where: { id: invoiceId } });
-    return { removed: true };
+    return this.prisma.$transaction(async (tx) => {
+      await tx.invoice.delete({ where: { id: invoiceId } });
+      await this.audit.record(
+        {
+          organizationId,
+          actorId,
+          action: 'invoice.deleted',
+          entityType: 'INVOICE',
+          entityId: invoiceId,
+          summary: `Deleted draft invoice ${formatDocNumber('INV', invoice.number)}`,
+          metadata: { number: invoice.number, total: invoice.total.toFixed(2) },
+        },
+        tx,
+      );
+      return { removed: true };
+    });
   }
 
   private async prepareLines(organizationId: string, lines: InvoiceLineDto[]) {

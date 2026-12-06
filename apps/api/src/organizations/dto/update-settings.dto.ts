@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsOptional, IsString } from 'class-validator';
+import { IsDateString, IsOptional, IsString } from 'class-validator';
 
 export class UpdateSettingsDto {
   @ApiProperty({
@@ -19,4 +19,14 @@ export class UpdateSettingsDto {
   @IsOptional()
   @IsString()
   defaultApAccountId?: string | null;
+
+  @ApiProperty({
+    required: false,
+    nullable: true,
+    example: '2026-06-30',
+    description: 'No journal entry dated on or before this date can be posted',
+  })
+  @IsOptional()
+  @IsDateString()
+  booksLockedThrough?: string | null;
 }

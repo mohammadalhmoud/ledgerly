@@ -32,8 +32,12 @@ export class OrganizationsController {
 
   @Roles(...ADMIN_ROLES)
   @Patch(':orgId')
-  update(@Param('orgId') orgId: string, @Body() dto: UpdateOrganizationDto) {
-    return this.organizationsService.update(orgId, dto);
+  update(
+    @Param('orgId') orgId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UpdateOrganizationDto,
+  ) {
+    return this.organizationsService.update(orgId, dto, user.userId);
   }
 
   @Get(':orgId/settings')
@@ -43,8 +47,12 @@ export class OrganizationsController {
 
   @Roles(...ADMIN_ROLES)
   @Patch(':orgId/settings')
-  updateSettings(@Param('orgId') orgId: string, @Body() dto: UpdateSettingsDto) {
-    return this.organizationsService.updateSettings(orgId, dto);
+  updateSettings(
+    @Param('orgId') orgId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UpdateSettingsDto,
+  ) {
+    return this.organizationsService.updateSettings(orgId, dto, user.userId);
   }
 
   @Get(':orgId/members')
@@ -57,9 +65,10 @@ export class OrganizationsController {
   addMember(
     @Param('orgId') orgId: string,
     @CurrentMembership() membership: RequestMembership,
+    @CurrentUser() user: AuthUser,
     @Body() dto: AddMemberDto,
   ) {
-    return this.organizationsService.addMember(orgId, membership.role, dto);
+    return this.organizationsService.addMember(orgId, membership.role, dto, user.userId);
   }
 
   @Roles(...ADMIN_ROLES)
@@ -68,9 +77,16 @@ export class OrganizationsController {
     @Param('orgId') orgId: string,
     @Param('memberId') memberId: string,
     @CurrentMembership() membership: RequestMembership,
+    @CurrentUser() user: AuthUser,
     @Body() dto: UpdateMemberDto,
   ) {
-    return this.organizationsService.updateMember(orgId, membership.role, memberId, dto);
+    return this.organizationsService.updateMember(
+      orgId,
+      membership.role,
+      memberId,
+      dto,
+      user.userId,
+    );
   }
 
   @Roles(...ADMIN_ROLES)
@@ -79,7 +95,8 @@ export class OrganizationsController {
     @Param('orgId') orgId: string,
     @Param('memberId') memberId: string,
     @CurrentMembership() membership: RequestMembership,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.organizationsService.removeMember(orgId, membership.role, memberId);
+    return this.organizationsService.removeMember(orgId, membership.role, memberId, user.userId);
   }
 }
