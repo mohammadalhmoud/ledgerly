@@ -1,0 +1,352 @@
+// Ledgerly database schema
+// Double-entry accounting, scoped to organizations.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  ACCOUNTANT
+  VIEWER
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+enum ContactType {
+  CUSTOMER
+  VENDOR
+  BOTH
+}
+
+enum EntryStatus {
+  DRAFT
+  POSTED
+  VOID
+}
+
+enum JournalSource {
+  MANUAL
+  INVOICE
+  BILL
+  PAYMENT
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PARTIALLY_PAID
+  PAID
+  VOID
+}
+
+enum BillStatus {
+  DRAFT
+  RECEIVED
+  PARTIALLY_PAID
+  PAID
+  VOID
+}
+
+enum PaymentDirection {
+  RECEIPT
+  DISBURSEMENT
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  CARD
+  CHECK
+  OTHER
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships   Membership[]
+  journalEntries JournalEntry[]
+}
+
+model Organization {
+  id                   String   @id @default(cuid())
+  name                 String
+  currency             String   @default("USD")
+  fiscalYearStartMonth Int      @default(1)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  memberships    Membership[]
+  settings       OrganizationSettings?
+  accounts       Account[]
+  contacts       Contact[]
+  journalEntries JournalEntry[]
+  invoices       Invoice[]
+  bills          Bill[]
+  payments       Payment[]
+  counters       Counter[]
+}
+
+model Membership {
+  id             String   @id @default(cuid())
+  role           Role     @default(ACCOUNTANT)
+  createdAt      DateTime @default(now())
+  userId         String
+  organizationId String
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+}
+
+model OrganizationSettings {
+  id             String @id @default(cuid())
+  organizationId String @unique
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  defaultArAccountId String?
+  defaultApAccountId String?
+  defaultArAccount   Account? @relation("DefaultAr", fields: [defaultArAccountId], references: [id], onDelete: SetNull)
+  defaultApAccount   Account? @relation("DefaultAp", fields: [defaultApAccountId], references: [id], onDelete: SetNull)
+}
+
+model Account {
+  id             String      @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  type           AccountType
+  description    String?
+  isCashAccount  Boolean     @default(false)
+  isActive       Boolean     @default(true)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  journalLines JournalLine[]
+  invoiceLines InvoiceLine[]
+  billLines    BillLine[]
+  payments     Payment[]
+
+  defaultArSettings OrganizationSettings[] @relation("DefaultAr")
+  defaultApSettings OrganizationSettings[] @relation("DefaultAp")
+
+  @@unique([organizationId, code])
+  @@index([organizationId, type])
+}
+
+model Contact {
+  id             String      @id @default(cuid())
+  organizationId String
+  type           ContactType @default(CUSTOMER)
+  name           String
+  email          String?
+  phone          String?
+  company        String?
+  address        String?
+  notes          String?
+  isActive       Boolean     @default(true)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invoices     Invoice[]
+  bills        Bill[]
+
+  @@index([organizationId, name])
+}
+
+model JournalEntry {
+  id             String        @id @default(cuid())
+  organizationId String
+  number         Int
+  date           DateTime      @db.Date
+  memo           String?
+  reference      String?
+  status         EntryStatus   @default(DRAFT)
+  source         JournalSource @default(MANUAL)
+  postedAt       DateTime?
+  voidedAt       DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdById  String?
+  createdBy    User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  lines        JournalLine[]
+  invoiceId    String?      @unique
+  invoice      Invoice?     @relation("InvoiceJournal", fields: [invoiceId], references: [id], onDelete: SetNull)
+  billId       String?      @unique
+  bill         Bill?        @relation("BillJournal", fields: [billId], references: [id], onDelete: SetNull)
+  paymentId    String?      @unique
+  payment      Payment?     @relation("PaymentJournal", fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, number])
+  @@index([organizationId, status, date])
+}
+
+model JournalLine {
+  id             String   @id @default(cuid())
+  journalEntryId String
+  accountId      String
+  description    String?
+  debit          Decimal  @default(0) @db.Decimal(18, 2)
+  credit         Decimal  @default(0) @db.Decimal(18, 2)
+
+  journalEntry JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  account      Account      @relation(fields: [accountId], references: [id])
+
+  @@index([journalEntryId])
+  @@index([accountId])
+}
+
+model Invoice {
+  id             String        @id @default(cuid())
+  organizationId String
+  number         Int
+  contactId      String
+  status         InvoiceStatus @default(DRAFT)
+  issueDate      DateTime      @db.Date
+  dueDate        DateTime      @db.Date
+  notes          String?
+  subtotal       Decimal       @default(0) @db.Decimal(18, 2)
+  total          Decimal       @default(0) @db.Decimal(18, 2)
+  postedAt       DateTime?
+  voidedAt       DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [contactId], references: [id])
+
+  lines        InvoiceLine[]
+  payments     Payment[]
+  journalEntry JournalEntry? @relation("InvoiceJournal")
+
+  @@unique([organizationId, number])
+  @@index([organizationId, status])
+  @@index([organizationId, contactId])
+}
+
+model InvoiceLine {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  accountId   String
+  description String
+  quantity    Decimal @default(1) @db.Decimal(18, 2)
+  unitPrice   Decimal @default(0) @db.Decimal(18, 2)
+  amount      Decimal @default(0) @db.Decimal(18, 2)
+  position    Int     @default(0)
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id])
+
+  @@index([invoiceId])
+  @@index([accountId])
+}
+
+model Bill {
+  id             String     @id @default(cuid())
+  organizationId String
+  number         Int
+  contactId      String
+  status         BillStatus @default(DRAFT)
+  billDate       DateTime   @db.Date
+  dueDate        DateTime   @db.Date
+  notes          String?
+  subtotal       Decimal    @default(0) @db.Decimal(18, 2)
+  total          Decimal    @default(0) @db.Decimal(18, 2)
+  postedAt       DateTime?
+  voidedAt       DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [contactId], references: [id])
+
+  lines        BillLine[]
+  payments     Payment[]
+  journalEntry JournalEntry? @relation("BillJournal")
+
+  @@unique([organizationId, number])
+  @@index([organizationId, status])
+  @@index([organizationId, contactId])
+}
+
+model BillLine {
+  id          String  @id @default(cuid())
+  billId      String
+  accountId   String
+  description String
+  quantity    Decimal @default(1) @db.Decimal(18, 2)
+  unitPrice   Decimal @default(0) @db.Decimal(18, 2)
+  amount      Decimal @default(0) @db.Decimal(18, 2)
+  position    Int     @default(0)
+
+  bill    Bill    @relation(fields: [billId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id])
+
+  @@index([billId])
+  @@index([accountId])
+}
+
+model Payment {
+  id             String           @id @default(cuid())
+  organizationId String
+  number         Int
+  direction      PaymentDirection
+  method         PaymentMethod    @default(BANK_TRANSFER)
+  date           DateTime         @db.Date
+  amount         Decimal          @db.Decimal(18, 2)
+  reference      String?
+  memo           String?
+  voidedAt       DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  invoiceId String?
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id])
+  billId    String?
+  bill      Bill?    @relation(fields: [billId], references: [id])
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id])
+
+  journalEntry JournalEntry? @relation("PaymentJournal")
+
+  @@unique([organizationId, number])
+  @@index([organizationId, invoiceId])
+  @@index([organizationId, billId])
+}
+
+model Counter {
+  organizationId String
+  key            String
+  value          Int      @default(0)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, key])
+}

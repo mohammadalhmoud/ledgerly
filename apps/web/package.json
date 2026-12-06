@@ -1,0 +1,14 @@
+{
+  "name": "@ledgerly/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ledgerly web client — React, Vite and Tailwind CSS",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  }
+}
