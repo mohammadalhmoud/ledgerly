@@ -3,10 +3,9 @@ const { pathToFileURL } = require('url');
 
 module.exports = {
   process(sourceText, sourcePath) {
-    const patched = sourceText.replaceAll(
-      'import.meta.url',
-      JSON.stringify(pathToFileURL(sourcePath).href),
-    );
+    const patched = sourceText
+      .replaceAll('import.meta.url', JSON.stringify(pathToFileURL(sourcePath).href))
+      .replaceAll('const require =', 'const _esmRequire =');
     const result = ts.transpileModule(patched, {
       fileName: sourcePath,
       compilerOptions: {
